@@ -138,3 +138,8 @@ No visor usado nos testes, só a temperatura da CPU foi vista.
 Projeto independente, sem ligação com a Husky. O protocolo foi descoberto por
 engenharia reversa, para permitir o uso do visor no Linux. Nenhum arquivo do
 programa original faz parte deste repositório. Use por sua conta e risco.
+
+## Licença
+
+[MIT](LICENSE): você pode usar, modificar e distribuir, desde que mantenha o aviso
+de direitos autorais.
