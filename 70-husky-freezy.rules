@@ -1,3 +1,5 @@
 # Visor do water cooler Husky Freezy (HCF300 / HKCF300)
-# Dá acesso ao usuário com sessão ativa na máquina, sem precisar de root.
+# "uaccess" dá acesso ao usuário com sessão ativa na máquina, sem precisar de root.
+# O número no nome do arquivo precisa ser menor que 73, que é quando o systemd
+# aplica o uaccess.
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="aa88", ATTRS{idProduct}=="8666", TAG+="uaccess"

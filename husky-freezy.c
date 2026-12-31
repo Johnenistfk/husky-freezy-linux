@@ -1,4 +1,21 @@
-/* Envia os sensores do computador ao visor do water cooler Husky Freezy. */
+/*
+ * husky-freezy: envia os sensores do computador ao visor do water cooler
+ * Husky Freezy (HCF300 / HKCF300).
+ *
+ * Como funciona, uma vez por segundo:
+ *
+ *     /sys e /proc  -->  struct leitura  -->  11 bytes  -->  /dev/hidrawN
+ *      (sensores)       (ler_sensores)    (montar_pacote)      (visor)
+ *
+ * No Linux, sensores e dispositivos aparecem como arquivos. Por isso o programa
+ * inteiro se resume a abrir, ler e escrever arquivos.
+ *
+ * Sugestão de leitura: comece pelo fim, em main() e rodar(), e suba conforme
+ * as funções forem aparecendo. O guia de estudo está em docs/CODIGO.md.
+ */
+
+/* Libera funções além do C padrão, como getopt_long(). Precisa vir antes dos
+ * #include, porque são eles que consultam esta definição. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -12,21 +29,34 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Linha que o kernel escreve no "uevent" do visor.
+ * 0003 = barramento USB, AA88 = fabricante (VID), 8666 = produto (PID). */
 #define VISOR_ID "HID_ID=0003:0000AA88:00008666"
-#define TAM_PACOTE 11 /* report ID 0 + 10 bytes */
-#define TAM_CAMINHO 512
+#define TAM_PACOTE 11   /* report ID 0 + 10 bytes de dados */
+#define TAM_CAMINHO 512 /* tamanho máximo dos caminhos que montamos */
 
-/* Trocados pelos testes para usar uma árvore de arquivos falsa. */
+/* Onde procurar os sensores. São variáveis, e não constantes, para que os
+ * testes apontem para uma pasta com arquivos falsos (veja teste.c). */
 static const char *raiz_sys = "/sys";
 static const char *raiz_proc = "/proc";
 
+/* Uma leitura completa dos sensores: temperaturas em °C, usos em %. */
 struct leitura {
     long cpu_temp, gpu_temp, cpu_uso, mem_uso, placa_temp, gpu_uso, fan_rpm, cpu_watts;
 };
 
 /* ---------- leitura de arquivos ---------- */
 
-/* Lê o arquivo como texto, sem a quebra de linha final. */
+/*
+ * Lê um arquivo pequeno como texto e tira a quebra de linha do final.
+ * Devolve false se o arquivo não existir ou não puder ser lido.
+ *
+ * "tam" é o tamanho total de buf. Lemos no máximo tam - 1 bytes para sobrar
+ * espaço para o '\0', que marca o fim de toda string em C.
+ *
+ * O_CLOEXEC fecha o arquivo se o processo executar outro programa. Aqui isso
+ * não acontece, mas é um bom hábito.
+ */
 static bool ler(const char *caminho, char *buf, size_t tam)
 {
     int fd = open(caminho, O_RDONLY | O_CLOEXEC);
@@ -42,6 +72,15 @@ static bool ler(const char *caminho, char *buf, size_t tam)
     return true;
 }
 
+/*
+ * Lê um arquivo que contém só um número inteiro.
+ *
+ * strtoll() deixa "fim" apontando para o primeiro caractere que não converteu:
+ *   fim == buf     nenhum dígito foi lido (arquivo vazio ou com letras)
+ *   *fim != '\0'   sobrou texto depois do número
+ *   errno != 0     o número não cabe em um long long
+ * atoi() seria mais curta, mas devolveria 0 nesses erros, sem avisar.
+ */
 static bool ler_num(const char *caminho, long long *valor)
 {
     char buf[64], *fim;
@@ -52,7 +91,13 @@ static bool ler_num(const char *caminho, long long *valor)
     return errno == 0 && fim != buf && *fim == '\0';
 }
 
-/* Lista os arquivos de /sys que batem com o padrão, em ordem alfabética. */
+/*
+ * Lista os arquivos de /sys que batem com o padrão, em ordem alfabética, e
+ * devolve quantos achou. glob() entende o "*" do mesmo jeito que o terminal.
+ *
+ * glob() reserva memória para a lista: quem chama listar() precisa chamar
+ * globfree() depois, mesmo que o resultado seja 0.
+ */
 static size_t listar(const char *padrao, glob_t *g)
 {
     char p[TAM_CAMINHO];
@@ -60,7 +105,13 @@ static size_t listar(const char *padrao, glob_t *g)
     return glob(p, 0, NULL, g) == 0 ? g->gl_pathc : 0;
 }
 
-/* Lê um arquivo que fica na mesma pasta de outro. */
+/*
+ * Lê um arquivo que fica na mesma pasta de outro. Por exemplo, a partir de
+ * ".../hwmon2/temp1_label" e "name", lê ".../hwmon2/name".
+ *
+ * "%.*s" imprime só os primeiros N caracteres de uma string. Aqui, N é a
+ * distância até a última barra, ou seja, o tamanho do nome da pasta.
+ */
 static bool ler_vizinho(const char *caminho, const char *nome, char *buf, size_t tam)
 {
     char p[TAM_CAMINHO];
@@ -69,6 +120,8 @@ static bool ler_vizinho(const char *caminho, const char *nome, char *buf, size_t
     return ler(p, buf, tam);
 }
 
+/* Diz se o driver é de placa de vídeo. strcmp() devolve 0 quando as strings são
+ * iguais, por isso o "!" na frente. */
 static bool driver_gpu(const char *nome)
 {
     return !strcmp(nome, "amdgpu") || !strcmp(nome, "nouveau") ||
@@ -77,6 +130,25 @@ static bool driver_gpu(const char *nome)
 
 /* ---------- sensores: devolvem 0 quando a leitura não existe ---------- */
 
+/*
+ * Em /sys/class/hwmon há uma pasta para cada chip de sensores:
+ *
+ *   hwmon2/name          "coretemp"       nome do driver
+ *   hwmon2/temp1_label   "Package id 0"   o que o sensor mede
+ *   hwmon2/temp1_input   "43000"          valor em milésimos de °C
+ *
+ * O número da pasta pode mudar a cada boot, então procuramos pelo nome.
+ */
+
+/*
+ * Temperatura do processador inteiro, e não de um núcleo só.
+ *
+ * A tabela vai do sensor preferido ao menos preferido: coretemp é o driver da
+ * Intel; k10temp e zenpower são da AMD.
+ *
+ * "static" dentro da função faz a tabela existir uma vez só, em vez de ser
+ * recriada a cada chamada.
+ */
 static long ler_cpu_temp(void)
 {
     static const char *const sensores[][2] = {
@@ -100,6 +172,7 @@ static long ler_cpu_temp(void)
                 strcmp(driver, sensores[s][0]) ||
                 !ler(arq, rotulo, sizeof rotulo) || strcmp(rotulo, sensores[s][1]))
                 continue;
+            /* troca o final do nome: temp1_label -> temp1_input */
             snprintf(p, sizeof p, "%.*sinput", (int)(strlen(arq) - strlen("label")), arq);
             if (ler_num(p, &v)) {
                 temp = v / 1000;
@@ -111,6 +184,7 @@ static long ler_cpu_temp(void)
     return temp;
 }
 
+/* Temperatura da primeira placa de vídeo encontrada. */
 static long ler_gpu_temp(void)
 {
     glob_t g = {0};
@@ -129,6 +203,7 @@ static long ler_gpu_temp(void)
     return temp;
 }
 
+/* Uso da GPU em %. O driver amdgpu já entrega o valor pronto neste arquivo. */
 static long ler_gpu_uso(void)
 {
     glob_t g = {0};
@@ -160,7 +235,17 @@ static long ler_fan_rpm(void)
     return rpm;
 }
 
-/* Uso desde a chamada anterior; a primeira devolve 0. */
+/*
+ * Uso da CPU em %, desde a chamada anterior. A primeira chamada devolve 0.
+ *
+ * /proc/stat não informa o uso, e sim quanto tempo a CPU passou em cada estado
+ * desde que o computador ligou. Para saber o uso, comparamos duas leituras:
+ *
+ *     uso = 1 - (tempo parado no período / tempo total no período)
+ *
+ * As variáveis "static" guardam a leitura anterior entre uma chamada e outra.
+ * Somar 0.5 antes de converter para long arredonda, em vez de cortar.
+ */
 static long ler_cpu_uso(void)
 {
     static unsigned long long ocioso_ant, total_ant;
@@ -168,12 +253,12 @@ static long ler_cpu_uso(void)
     char p[TAM_CAMINHO], buf[256];
 
     snprintf(p, sizeof p, "%s/stat", raiz_proc);
-    /* user nice system idle iowait irq softirq steal */
+    /* ordem das colunas: user nice system idle iowait irq softirq steal */
     if (!ler(p, buf, sizeof buf) ||
         sscanf(buf, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &c[0], &c[1],
                &c[2], &c[3], &c[4], &c[5], &c[6], &c[7]) != 8)
         return 0;
-    ocioso = c[3] + c[4];
+    ocioso = c[3] + c[4]; /* idle + iowait */
     for (int i = 0; i < 8; i++)
         total += c[i];
 
@@ -187,6 +272,10 @@ static long ler_cpu_uso(void)
     return uso;
 }
 
+/*
+ * Uso da memória em %. Usamos MemAvailable, e não MemFree: o Linux ocupa a
+ * memória livre com cache, que ele devolve assim que algum programa precisa.
+ */
 static long ler_mem_uso(void)
 {
     char p[TAM_CAMINHO], buf[4096];
@@ -201,7 +290,20 @@ static long ler_mem_uso(void)
     return (long)(100.0 * (1.0 - (double)livre / (double)total) + 0.5);
 }
 
-/* Potência via RAPL. O kernel só deixa o root ler; sem acesso, 0. */
+/*
+ * Potência da CPU em watts, pelo medidor de energia do processador (RAPL).
+ *
+ * O arquivo traz a energia gasta até agora, em microjoules. Como watt é joule
+ * por segundo, dividimos a energia gasta entre duas leituras pelo tempo que
+ * passou. O contador volta a zero de tempos em tempos; nessa hora a leitura
+ * nova é menor que a anterior, e devolvemos 0 só naquela vez.
+ *
+ * O kernel só deixa o root ler este arquivo. Rodando como usuário comum, o
+ * resultado é sempre 0.
+ *
+ * CLOCK_MONOTONIC é um relógio que nunca anda para trás, mesmo se a hora do
+ * computador for ajustada.
+ */
 static long ler_cpu_watts(void)
 {
     static long long energia_ant = -1;
@@ -223,6 +325,8 @@ static long ler_cpu_watts(void)
     return watts;
 }
 
+/* Junta todas as leituras. Os campos que não aparecem aqui, como placa_temp,
+ * ficam em 0: em C, é o que acontece com o resto de uma struct inicializada. */
 static struct leitura ler_sensores(void)
 {
     return (struct leitura){
@@ -238,15 +342,24 @@ static struct leitura ler_sensores(void)
 
 /* ---------- visor ---------- */
 
+/* Mantém v entre 0 e max. Sem isso, 256 viraria 0 ao ser guardado em um byte. */
 static long limitar(long v, long max)
 {
     return v < 0 ? 0 : v > max ? max : v;
 }
 
+/*
+ * Converte a leitura no formato que o visor entende (veja docs/PROTOCOLO.md).
+ *
+ * Ventoinha e potência podem passar de 255, então ocupam dois bytes cada, com
+ * o mais significativo primeiro (big-endian). Exemplo com 1777 RPM:
+ *
+ *     1777 = 0x06F1   ->   1777 >> 8 = 0x06   e   1777 & 0xFF = 0xF1
+ */
 static void montar_pacote(const struct leitura *l, uint8_t p[TAM_PACOTE])
 {
     long fan = limitar(l->fan_rpm, 0xFFFF), watts = limitar(l->cpu_watts, 0xFFFF);
-    p[0] = 0; /* report ID */
+    p[0] = 0; /* report ID: o visor não usa, mas o Linux exige este byte */
     p[1] = (uint8_t)limitar(l->cpu_temp, 255);
     p[2] = (uint8_t)limitar(l->gpu_temp, 255);
     p[3] = (uint8_t)limitar(l->cpu_uso, 255);
@@ -259,7 +372,11 @@ static void montar_pacote(const struct leitura *l, uint8_t p[TAM_PACOTE])
     p[10] = (uint8_t)(watts & 0xFF);
 }
 
-/* Acha o visor pelo ID USB, porque o número do hidraw pode mudar. */
+/*
+ * Acha o visor pelo ID USB e escreve em "dev" o caminho dele, como
+ * "/dev/hidraw3". Teclados e mouses também aparecem como hidraw, e o número
+ * pode mudar a cada boot, por isso não dá para deixar o caminho fixo.
+ */
 static bool achar_visor(char *dev, size_t tam)
 {
     glob_t g = {0};
@@ -277,7 +394,11 @@ static bool achar_visor(char *dev, size_t tam)
     return achou;
 }
 
+/* Daqui para baixo é o programa em si. teste.c define TESTE antes de incluir
+ * este arquivo, para usar as funções acima com o main() dele. */
 #ifndef TESTE
+/* Pausa por um número de segundos que pode ter casas decimais. nanosleep() quer
+ * a parte inteira e a fração (em nanossegundos) separadas. */
 static void dormir(double segundos)
 {
     struct timespec ts = {.tv_sec = (time_t)segundos};
@@ -285,7 +406,10 @@ static void dormir(double segundos)
     nanosleep(&ts, NULL);
 }
 
-/* Avisa uma vez por problema, para não encher o log enquanto espera. */
+/*
+ * Mostra um problema uma vez só, para não encher o log enquanto esperamos o
+ * visor voltar. avisar(NULL) indica que está tudo bem de novo.
+ */
 static void avisar(const char *msg)
 {
     static char ultima[256];
@@ -294,13 +418,19 @@ static void avisar(const char *msg)
     snprintf(ultima, sizeof ultima, "%s", msg ? msg : "");
 }
 
-/* Envia sem parar; se o visor sumir, espera ele voltar. */
+/*
+ * Laço principal: lê os sensores, monta o pacote e envia, sem parar.
+ *
+ * "fd" (file descriptor) é o número que representa o visor aberto; -1 quer
+ * dizer desconectado. Se o envio falhar, por exemplo porque o cabo foi
+ * retirado, fechamos o visor e a próxima volta tenta achá-lo de novo.
+ */
 static void rodar(double intervalo, bool detalhes, bool teste)
 {
     const struct leitura fixa = {11, 22, 33, 44, 55, 66, 1777, 88};
     int fd = -1;
 
-    ler_cpu_uso();
+    ler_cpu_uso(); /* primeira leitura, só para ter com o que comparar */
     for (;; ) {
         dormir(intervalo);
         if (fd < 0) {
@@ -336,6 +466,7 @@ static void rodar(double intervalo, bool detalhes, bool teste)
     }
 }
 
+/* Texto de ajuda: vai para stdout quando foi pedido, e para stderr em erros. */
 static void ajuda(FILE *f)
 {
     fputs("Uso: husky-freezy [opções]\n"
@@ -346,6 +477,10 @@ static void ajuda(FILE *f)
           "  -h, --ajuda          mostra esta ajuda\n", f);
 }
 
+/*
+ * Lê as opções do terminal e começa o laço principal.
+ * Código de saída: 0 = tudo certo, 2 = opção inválida.
+ */
 int main(int argc, char **argv)
 {
     static const struct option opcoes[] = {
@@ -360,11 +495,17 @@ int main(int argc, char **argv)
     char *fim;
     int o;
 
+    /* Escreve a cada linha. Sem isso, as mensagens demorariam a aparecer no
+     * journal, porque a saída só é descarregada quando o buffer enche. */
     setvbuf(stdout, NULL, _IOLBF, 0);
+
+    /* Em "i:vth", os dois-pontos indicam que -i recebe um valor. */
     while ((o = getopt_long(argc, argv, "i:vth", opcoes, NULL)) != -1) {
         switch (o) {
         case 'i':
             intervalo = strtod(optarg, &fim);
+            /* escrito com "!" para recusar também "nan", que falha em toda
+             * comparação */
             if (fim == optarg || *fim || !(intervalo >= 0.1 && intervalo <= 60)) {
                 fputs("O intervalo deve ser de 0.1 a 60 segundos.\n", stderr);
                 return 2;
@@ -380,6 +521,6 @@ int main(int argc, char **argv)
         ajuda(stderr);
         return 2;
     }
-    rodar(intervalo, detalhes, teste);
+    rodar(intervalo, detalhes, teste); /* só termina com um sinal, como Ctrl+C */
 }
 #endif

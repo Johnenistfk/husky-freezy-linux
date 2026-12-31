@@ -1,9 +1,17 @@
+# make             compila o programa
+# make check       roda os testes (não usa o visor)
+# make install     instala para o usuário atual e inicia o serviço
+# make uninstall   desfaz o make install
+# make clean       apaga os arquivos compilados
+
+# -Wall e -Wextra ligam os avisos do compilador, que apontam erros comuns.
 CFLAGS ?= -O2
 CFLAGS += -std=c17 -Wall -Wextra
 
 husky-freezy: husky-freezy.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
 
+# -fsanitize encontra erros de memória e comportamento indefinido nos testes.
 teste: teste.c husky-freezy.c
 	$(CC) -std=c17 -Wall -Wextra -g -fsanitize=address,undefined -o $@ $<
 
