@@ -1,0 +1,11 @@
+[Unit]
+Description=Visor do water cooler Husky Freezy
+
+[Service]
+ExecStart=%h/.local/bin/husky-freezy
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
